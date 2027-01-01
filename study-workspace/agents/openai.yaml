@@ -1,0 +1,6 @@
+interface:
+  display_name: "Study Workspace"
+  short_description: "管理本地学习计划、记录与总结"
+  default_prompt: "Use $study-workspace to create or continue a structured learning project."
+policy:
+  allow_implicit_invocation: true
