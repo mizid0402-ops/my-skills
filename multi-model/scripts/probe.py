@@ -30,6 +30,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+import agy_runtime  # noqa: E402
 import dispatch as disp  # noqa: E402
 import guard  # noqa: E402
 import state_store  # noqa: E402
@@ -45,6 +46,9 @@ ROLE_TO_TIER = {
     "sol": ("main", "gpt"),
     "opus": ("main", "claude"),
     "sonnet": ("light", "claude"),
+    "carbon": ("deep", "gemini"),
+    "neon": ("main", "gemini"),
+    "hydrogen": ("light", "gemini"),
 }
 TIER_ORDER = ("deep", "main", "light")
 AGENT_ORDER = ("gpt", "claude", "gemini")
@@ -71,7 +75,7 @@ def codex_cache_path(override: str | None = None) -> Path:
 def load_models_doc() -> dict[str, object]:
     path = models_path()
     if not path.exists():
-        raise ProbeError(f"找不到模型配置文件：{path}")
+        raise ProbeError(f"找不到模型配置文件：{path}，请先运行 probe.py sync 生成")
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
@@ -192,6 +196,21 @@ def _run_minimal_probe(provider: str, model: str, timeout: int) -> tuple[bool, s
                 cmd += ["--model", model]
         else:
             exe = disp.find_cli("gemini")
+            if agy_runtime.is_agy_exe(exe):
+                log = Path(tmp) / "agy-probe.log"
+                try:
+                    rc, parsed, out_text = agy_runtime.run_agy_turn(
+                        exe, cwd, prompt, model=model or "gemini-4-hydrogen",
+                        effort="low", writable=False, log=log, timeout=timeout,
+                    )
+                except subprocess.TimeoutExpired:
+                    return False, "timeout", f"超过 {timeout} 秒无响应", None
+                if rc == 0 and parsed.get("status") == "SUCCESS" and "正常" in parsed.get("response", ""):
+                    init_model = parsed.get("init_model")
+                    canonical = agy_runtime.split_model_effort(init_model)[0] if init_model else None
+                    return True, "ok", "正常", canonical
+                detail = str(parsed.get("error") or out_text or "").strip()[-260:]
+                return False, disp.classify_error_text(detail), detail, None
             cmd = [exe, "-p", "", "-o", "json", "--approval-mode", "plan"]
             if model and not model.endswith("-default"):
                 cmd += ["-m", model]
@@ -450,7 +469,7 @@ def _refresh_local_cli_versions(doc: dict[str, object], online: bool = False) ->
     today = datetime.now().date().isoformat()
     lines: list[str] = []
     for provider in disp.PROVIDERS:
-        exe = next((shutil.which(b) for b in disp.CLI_BINARIES[provider] if shutil.which(b)), None)
+        exe = disp.locate_cli(provider)
         if not exe:
             lines.append(f"- {provider:8} 未安装（包名：{disp.CLI_PACKAGES[provider]}）")
             continue
@@ -476,7 +495,7 @@ def cmd_check_cli(args: argparse.Namespace) -> None:
     pre_latest: dict[str, str | None] = {}
     pre_ver: dict[str, str | None] = {}
     for provider in disp.PROVIDERS:
-        exe = next((shutil.which(b) for b in disp.CLI_BINARIES[provider] if shutil.which(b)), None)
+        exe = disp.locate_cli(provider)
         if exe:
             pre_ver[provider] = disp.cli_version(exe)
             pre_latest[provider] = npm_latest_version(disp.CLI_PACKAGES[provider]) if args.online else None
@@ -513,6 +532,51 @@ def cmd_check_cli(args: argparse.Namespace) -> None:
         print(line)
 
 
+# Claude 和 Gemini 没有可查的本机型号列表，新建时用这里的；Codex 的型号从本机读取。
+FIRST_MODELS = {
+    "claude": {"opus": "claude-opus-5-6", "sonnet": "claude-sonnet-5-6"},
+    "gemini": {"neon": "gemini-4-neon", "hydrogen": "gemini-4-hydrogen"},
+}
+
+
+def _first_gpt_models(exe: str) -> dict[str, str]:
+    """本机 Codex 列出的各系列最新型号；读不到时用默认型号。"""
+    try:
+        res = subprocess.run([exe, "debug", "models"], capture_output=True, encoding="utf-8",
+                             errors="replace", stdin=subprocess.DEVNULL, timeout=60)
+        listed = [m["slug"] for m in json.loads(res.stdout)["models"] if m.get("visibility") == "list"]
+    except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError):
+        listed = []
+    found: dict[str, str] = {}
+    for role, default in disp.codex_role.DEFAULT_MODELS.items():
+        same = [(parsed[1], slug) for slug in listed if (parsed := _gpt_series_ver(slug)) and parsed[0] == role]
+        found[role] = max(same)[1] if same else default
+    return found
+
+
+def _seed_models(installed: dict[str, str]) -> None:
+    """没有模型清单时新建；之后新装了一家也补进来。清单里已有的公司不动。都标为未测，不调用模型。"""
+    exists = models_path().exists()
+    tiers = load_models_doc().get("tiers") if exists else {}
+    tiers = tiers if isinstance(tiers, dict) else {}
+    listed = {agent for tier in tiers.values() if isinstance(tier, dict) for agent in tier}
+    missing = {p: exe for p, exe in installed.items() if PROVIDER_TO_AGENT[p] not in listed}
+    if not missing:
+        if not exists:
+            raise ProbeError("没有找到 claude、codex 或 agy 命令行，请先安装并登录其中一个")
+        return
+    found = {p: _first_gpt_models(exe) if p == "codex" else FIRST_MODELS[p] for p, exe in missing.items()}
+    with state_store.state_lock():
+        doc = load_models_doc() if models_path().exists() else {"roles": {}, "tiers": {}, "candidates": [], "cli_tools": {}}
+        for provider, picked in found.items():
+            for role, model in picked.items():
+                tier, agent = ROLE_TO_TIER[role]
+                doc.setdefault("roles", {}).setdefault(role, model)
+                doc.setdefault("tiers", {}).setdefault(tier, {}).setdefault(agent, {"id": model, "status": "unknown"})
+        save_models_doc(doc)
+    print(f"{'已补充' if exists else '已新建'}模型清单（{'、'.join(missing)}）：{models_path()}\n")
+
+
 def cmd_sync(args: argparse.Namespace) -> None:
     today = datetime.now().date()
     today_str = today.isoformat()
@@ -521,11 +585,9 @@ def cmd_sync(args: argparse.Namespace) -> None:
     cache_file = codex_cache_path(args.codex_cache)
 
     # 先离线采集本机 CLI 版本（放锁外）
-    local_cli_vers: dict[str, str] = {}
-    for provider in disp.PROVIDERS:
-        exe = next((shutil.which(b) for b in disp.CLI_BINARIES[provider] if shutil.which(b)), None)
-        if exe:
-            local_cli_vers[provider] = disp.cli_version(exe)
+    installed = {p: exe for p in disp.PROVIDERS if (exe := disp.locate_cli(p))}
+    local_cli_vers = {provider: disp.cli_version(exe) for provider, exe in installed.items()}
+    _seed_models(installed)
 
     # 第一步：锁内合并免费证据（日志成功日期 + CLI 版本），并读取全档状态
     def _reconcile(doc: dict[str, object]) -> dict[str, object]:
@@ -661,7 +723,7 @@ def cmd_verify(args: argparse.Namespace) -> None:
             update_models_doc(lambda doc: _apply_probe_outcome(doc, agent, args.model, False, kind, canonical, today_str))
         hint = ""
         if kind == "model_not_found":
-            exe = next((shutil.which(b) for b in disp.CLI_BINARIES[args.provider] if shutil.which(b)), None)
+            exe = disp.locate_cli(args.provider)
             ver = disp.cli_version(exe) if exe else "unknown"
             hint = f"（本地 {args.provider} CLI：{ver}，建议先跑 check-cli --online 检查升级）"
         raise ProbeError(f"探测失败 [{args.provider}/{args.model}] 类型={kind}{hint}：{detail}")
@@ -710,6 +772,12 @@ def cmd_promote(args: argparse.Namespace) -> None:
         history = doc.setdefault("role_history", {})
         assert isinstance(roles, dict) and isinstance(history, dict)
         cands = doc.get("candidates") or []
+        if args.role in ROLE_TO_TIER:  # --force 也不能把一家的型号换给另一家
+            agent = ROLE_TO_TIER[args.role][1]
+            makers = {_candidate_agent(c) for c in cands if isinstance(c, dict) and c.get("id") == args.model} - {None}
+            makers = makers or {name for name in AGENT_ORDER if args.model.lower().startswith(name)}
+            if makers and agent not in makers:
+                raise ProbeError(f"{args.model} 是 {'、'.join(sorted(makers))} 的型号，不能用作 {args.role}（{agent}）")
         allowed = any(
             isinstance(c, dict) and c.get("id") == args.model and c.get("status") in ("verified", "callable")
             for c in cands

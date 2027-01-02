@@ -222,7 +222,7 @@ class RunRecordTests(unittest.TestCase):
 
     def test_stop_implement_lists_changed_files(self) -> None:
         tree = self.worktree()
-        code, err = self.stop_running(self.popen("sleep", scene="implement", workdir=tree, MM_FAKE_WRITE="1"))
+        code, err = self.stop_running(self.popen("sleep", "--allow-paths", "*", scene="implement", workdir=tree, MM_FAKE_WRITE="1"))
         self.assertEqual(code, 4, err)
         [run] = self.records()
         self.assertEqual((run["status"], run["writable"], run["changed"]), ("stopped", True, ["half.txt"]))
@@ -398,7 +398,7 @@ class RunRecordTests(unittest.TestCase):
 
     def test_writer_keeps_permission_only_for_queued(self) -> None:
         tree = self.worktree()
-        proc = self.popen("wait", "--task-id", "T1", scene="implement", workdir=tree,
+        proc = self.popen("wait", "--task-id", "T1", "--allow-paths", "*", scene="implement", workdir=tree,
                           MM_FAKE_WRITE="1", MM_FAKE_REPLY="write")
         run = self.wait_running()
         self.say(run, "m01", "再加一个文件")

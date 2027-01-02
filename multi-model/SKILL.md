@@ -42,7 +42,7 @@ description: 多模型分工流程，从想法到合并：每次使用前先跑 
 
 模型池与 CLI 版本统一保存在技能目录之外的 `~\.config\multi-model\models.json`，项目登记保存在同目录 `projects.json`（可用环境变量 `MULTI_MODEL_HOME` 覆盖）。每次进入 `multi-model` 流程前：
 
-1. **零额度全档本地对账**：开工前先跑 `probe.py sync`（零模型调用），汇总 `role-usage.jsonl` 真实成功日期刷新 `last_success`、对账本机 CLI 版本与 Codex `models_cache.json`，列出过期/未测项与线索。严格区分 `last_success`（调用成功）与 `last_verified`（实际应答型号已核实）。
+1. **零额度全档本地对账**：开工前先跑 `probe.py sync`（零模型调用），没有模型清单时按本机已装的命令行新建，后来新装的一家自动补入；汇总 `role-usage.jsonl` 真实成功日期刷新 `last_success`、对账本机 CLI 版本与 Codex `models_cache.json`，列出过期/未测项与线索。严格区分 `last_success`（调用成功）与 `last_verified`（实际应答型号已核实）。
 2. **显式按需补测、确认再切默认**：仅在 `sync` 报出过期/未测或 Codex 缓存新线索时，显式运行 `probe.py sync --probe`（串行、单次最多 3 个，遇限流/认证异常立即停）；测通的新型号自动进 `candidates`，**默认槽位经用户确认后由 `probe.py promote` 同步更新 `roles` 与 `tiers`**，旧版保留在 `fallback` / `role_history` 随时回滚。Claude 全系大版本跃迁仍靠官方公告或用户告知后显式 `verify`，不凭空盲猜。
 3. **CLI 版本异常联动提醒**：若调用报 `model_not_found`（多为本地 CLI 版本过旧），脚本会自动输出当前 CLI 版本提示，先排查升级 CLI 再调整模型池；明确不存在的型号标 `unavailable`，超时/限流/断网不标下线。
 
@@ -191,9 +191,9 @@ D3 导出图片给几个尺寸？
 
 ## 命令
 
-脚本在本技能目录的 `scripts/`，7 个场景提示词模板在 `scenes/`（**不要写死单一客户端路径**，以当前加载到的 `multi-model` 技能目录为准）。任务书和报告放项目外的临时目录。派活一律放后台跑。
+脚本在本技能目录的 `scripts/`，8 个场景提示词模板在 `scenes/`（**不要写死单一客户端路径**，以当前加载到的 `multi-model` 技能目录为准）。任务书和报告放项目外的临时目录。派活一律放后台跑。
 
-- **三端平权统一入口 `dispatch.py`**（推荐）：支持 `--provider auto|codex|claude|gemini`、`--me` 自动跳过当前主控、`--allow-paths` 写入越界校验、跨会话审查轮数硬计数、失败冷却及只读场景前后目录快照守卫。
+- **三端平权统一入口 `dispatch.py`**（推荐）：支持 `--provider auto|codex|claude|gemini`、`--me` 自动跳过当前主控（本机只有这一家时改用它的另一个型号）、`--allow-paths` 写入越界校验（`implement` 必填）、跨会话审查轮数硬计数、失败冷却及只读场景前后目录快照守卫。
 - **兼容入口 `codex_role.py`**：保留给纯 Codex 派发，没有派活记录、停止和插话。
 
 **派活记录**：每次派活自动存到 `~\.config\multi-model\runs\<run_id>\`（启动时打印路径），供用户查看、停止和插话，不另开对话。
@@ -226,7 +226,7 @@ py -3.12 "$S\probe.py" rollback --role astra
 py -3.12 "$S\probe.py" stats [--days 30]
 ```
 
-`search` 是唯一开联网搜索的角色（只读、Sol）；其他角色一律关掉联网搜索。shell 联网按 Codex 默认关闭，
+`search` 是唯一开联网搜索的角色（只读、Sol）；其他角色派给 Codex、Claude 时一律关掉联网搜索，`agy` 没有这个开关，涉密项目不派给它。shell 联网按 Codex 默认关闭，
 脚本不另外锁，所以不要在 `~\.codex\config.toml` 里打开 `sandbox_workspace_write.network_access`。
 
 - **主控出的收据**（轻流程第 4 步）：写在审查报告旁边，文件名 `<审查报告>.receipt.json`，UTF-8：

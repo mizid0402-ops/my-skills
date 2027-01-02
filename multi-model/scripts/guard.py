@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import fnmatch
+import hashlib
 import os
 import subprocess
 import threading
@@ -10,6 +11,7 @@ import time
 from pathlib import Path
 
 POLL_SECONDS = 0.5
+HASH_LIMIT = 5 * 1024 * 1024
 ACTIVE_MARK = "MULTI_MODEL_ACTIVE"
 HOST_SESSION_VARS = (
     "ANTIGRAVITY_AGENT",
@@ -96,14 +98,24 @@ def communicate(proc: subprocess.Popen[bytes], data: bytes, timeout: int, run=No
                 raise
 
 
-def snapshot(workdir: Path) -> tuple[str, dict[str, tuple[str, tuple[int, int] | None]]]:
-    """记录目录当前 HEAD 与文件状态快照，用于只读场景事后防篡改校验。"""
+def snapshot(workdir: Path) -> tuple[str, dict[str, tuple[str, tuple[int, int] | str | None]]]:
+    """记录目录当前 HEAD 与文件状态快照，用于只读场景事后防篡改校验。Git 项目里未提交的文件按内容比较。"""
     def stat_rel(rel: str) -> tuple[int, int] | None:
         try:
             st = (workdir / rel).stat()
             return st.st_size, st.st_mtime_ns
         except OSError:
             return None
+
+    def content_rel(rel: str) -> tuple[int, int] | str | None:
+        """大小和修改时间可以还原，内容不行；太大的文件仍按大小和时间。"""
+        path = workdir / rel
+        try:
+            if path.is_file() and path.stat().st_size <= HASH_LIMIT:
+                return hashlib.sha1(path.read_bytes()).hexdigest()
+        except OSError:
+            pass
+        return stat_rel(rel)
 
     git = ["git", "--no-optional-locks", "-C", str(workdir), "-c", "core.quotePath=false"]
     listed = subprocess.run(
@@ -125,12 +137,12 @@ def snapshot(workdir: Path) -> tuple[str, dict[str, tuple[str, tuple[int, int] |
             if len(entry) <= 3:
                 continue
             status, rel = entry[:2], entry[3:]
-            entries[rel] = (status, stat_rel(rel))
+            entries[rel] = (status, content_rel(rel))
             if ("R" in status or "C" in status) and idx < len(tokens):
                 old_rel = tokens[idx]
                 idx += 1
                 if old_rel:
-                    entries[old_rel] = (status + "<-", stat_rel(old_rel))
+                    entries[old_rel] = (status + "<-", content_rel(old_rel))
         return head, entries
 
     files: dict[str, tuple[str, tuple[int, int] | None]] = {}

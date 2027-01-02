@@ -32,6 +32,7 @@ if str(SCRIPT_DIR) not in sys.path:
 
 import guard  # noqa: E402
 import scene_loader  # noqa: E402
+import settings  # noqa: E402
 import state_store  # noqa: E402
 
 CONFIG_DIR = Path(os.environ.get("MULTI_MODEL_HOME", Path.home() / ".config" / "multi-model"))
@@ -47,6 +48,8 @@ DISABLED_FEATURES = (
 )
 VERDICT_ROLES = ("code-review", "cross-check")
 WEB_ROLES = ("search",)
+# 收尾要用的时间，也算在审查占住的名额里。
+SLOT_MARGIN = 900
 VERDICT_SCHEMA = {
     "type": "object", "additionalProperties": False, "required": ["verdict", "report"],
     "properties": {"verdict": {"type": "string", "enum": ["PASS", "FAIL"]},
@@ -105,6 +108,9 @@ ROLES = {
     "implement": Role("sol", "workspace-write", "high",
                       "你是实现者。只改任务书允许的路径，只跑任务书点名的测试模块。"
                       "最后报告：改了哪些文件、跑了哪些命令和原始结果、没做到什么。"),
+    "handoff": Role("sol", "workspace-write", "medium",
+                    "你是从办公室会议一键唤起的接手执行者。先读会议交接文档，再按会议共识检查并合入待采纳的补丁或继续实现；"
+                    "有未决项时先整理清晰给用户拍板，不提交、不推送。"),
 }
 
 
@@ -293,11 +299,15 @@ def find_codex() -> str:
 
 def isolation_args(role: str) -> list[str]:
     config_path = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex")) / "config.toml"
-    config = tomllib.loads(config_path.read_text(encoding="utf-8-sig"))
+    # 新装的 Codex 可能还没有这个文件。
+    config = tomllib.loads(config_path.read_text(encoding="utf-8-sig")) if config_path.is_file() else {}
     result: list[str] = []
     for name in config.get("mcp_servers", {}):
         result += ["-c", f"mcp_servers.{name}.enabled=false"]
+    allow_multi = settings.max_subagents() > 0
     for feature in DISABLED_FEATURES:
+        if feature == "multi_agent" and allow_multi:
+            continue
         result += ["--disable", feature]
     # 实测：brainstorming 技能会让实现者停下来等确认，提示词里禁用压不住，只能整段不给。
     web_search = "live" if role in WEB_ROLES else "disabled"
@@ -362,7 +372,7 @@ def read_session(log: Path) -> str | None:
     return None
 
 
-def build_resume_command(codex: str, isolation: list[str], session: str, folder: Path, workdir: Path,
+def build_resume_command(codex: str, isolation: list[str], session: str | None, folder: Path, workdir: Path,
                          model: str, effort: str, writable: bool) -> list[str]:
     # resume 自己不认 -s / -C，要写在它前面；不写就会沿用原会话的权限。
     command = [codex, "exec", *isolation, "--json", "--skip-git-repo-check",
@@ -371,7 +381,9 @@ def build_resume_command(codex: str, isolation: list[str], session: str, folder:
                "-C", str(workdir), "-o", str(folder / "last.md")]
     if os.name == "nt" and not writable:
         command += ["-c", 'windows.sandbox="unelevated"']
-    return [*command, "resume", session, "-"]
+    if session:
+        return [*command, "resume", session, "-"]
+    return [*command, "-"]
 
 
 def read_verdict(last: Path) -> tuple[str, str]:
@@ -517,6 +529,10 @@ def dispatch(args: argparse.Namespace) -> dict[str, object]:
     summary["log"] = str(log)
     with tempfile.TemporaryDirectory() as folder:
         command = build_command(args, codex, isolation, Path(folder), model)
+        try:
+            slot = state_store.take_slot(limits, args.timeout + SLOT_MARGIN, force=args.force)
+        except state_store.StateError as error:
+            raise DispatchError(str(error)) from None
         started = time.monotonic()
         try:
             summary["exit_code"] = run_codex(command, prompt, args, log)
@@ -532,6 +548,7 @@ def dispatch(args: argparse.Namespace) -> dict[str, object]:
             state_store.record_failure("codex", model, str(summary["error_kind"]), str(error))
             raise DispatchError(f"{error}。日志：{log}") from None
         finally:
+            state_store.free_slot(slot)
             summary["seconds"] = round(time.monotonic() - started)
             summary["usage"] = read_usage(log)
             append_usage(summary)

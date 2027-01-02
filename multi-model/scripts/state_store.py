@@ -13,6 +13,7 @@ import json
 import os
 import tempfile
 import time
+import uuid
 from pathlib import Path
 from typing import Iterator
 
@@ -102,7 +103,7 @@ def cooldown_seconds() -> int:
 def load_state() -> dict[str, dict[str, object]]:
     path = state_file()
     if not path.exists():
-        return {"failed": {}, "rounds": {}, "stopped": {}}
+        return {"failed": {}, "rounds": {}, "stopped": {}, "active": {}}
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
@@ -112,7 +113,8 @@ def load_state() -> dict[str, dict[str, object]]:
     failed = raw.get("failed") if isinstance(raw.get("failed"), dict) else {}
     rounds = raw.get("rounds") if isinstance(raw.get("rounds"), dict) else {}
     stopped = raw.get("stopped") if isinstance(raw.get("stopped"), dict) else {}
-    return {"failed": dict(failed), "rounds": dict(rounds), "stopped": dict(stopped)}
+    active = raw.get("active") if isinstance(raw.get("active"), dict) else {}
+    return {"failed": dict(failed), "rounds": dict(rounds), "stopped": dict(stopped), "active": dict(active)}
 
 
 def save_state(state: dict[str, dict[str, object]]) -> None:
@@ -267,6 +269,37 @@ def round_limits(round_key: str, role: str, reviewer: str, max_rounds: int) -> l
 def check_round_limits(limits: list[tuple[str, int]], *, force: bool = False) -> int:
     """逐项检查，返回第一项（这位复核者）的轮次号。"""
     return [check_round_limit(key, limit, force=force) for key, limit in limits][0]
+
+
+def take_slot(limits: list[tuple[str, int]], seconds: int, *, force: bool = False) -> str | None:
+    """审查期间先占住名额，同时派出的几次合起来也不超上限。进程被强行结束时，名额到期自动放开。"""
+    limits = [] if force else [(key, limit) for key, limit in limits if limit > 0]
+    if not limits:
+        return None
+    token = uuid.uuid4().hex
+    with state_lock():
+        state, now = load_state(), time.time()
+        active = {key: {name: until for name, until in held.items() if until > now}
+                  for key, held in state["active"].items() if isinstance(held, dict)}
+        for key, limit in limits:
+            held = active.setdefault(key, {})
+            if int(state["rounds"].get(key, 0)) + len(held) >= limit:
+                raise StateError(f"该任务还有 {len(held)} 次审查在进行，再派会超过 {limit} 轮上限，请等它们结束。")
+            held[token] = now + seconds
+        state["active"] = {key: held for key, held in active.items() if held}
+        save_state(state)
+    return token
+
+
+def free_slot(token: str | None) -> None:
+    if token is None:
+        return
+    with state_lock():
+        state = load_state()
+        active = {key: {name: until for name, until in held.items() if name != token}
+                  for key, held in state["active"].items() if isinstance(held, dict)}
+        state["active"] = {key: held for key, held in active.items() if held}
+        save_state(state)
 
 
 def record_review_round(limits: list[tuple[str, int]]) -> None:

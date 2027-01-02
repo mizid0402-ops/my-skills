@@ -24,9 +24,9 @@ MODELS_FILE = CONFIG_DIR / "models.json"
 # 关卡不能放行对关卡自己和常驻规则的修改，这些由用户看过再合。
 PROTECTED = (
     "agents.md", "*/agents.md", "claude.md", "*/claude.md", "gemini.md", "*/gemini.md",
-    ".claude/*", ".codex/*", ".gemini/*", ".mcp.json",
-    ".gitignore", "*/.gitignore", ".gitattributes", "*/.gitattributes", ".gitmodules",
-    ".github/*", ".husky/*", ".env*", "*/.env*", "*.local.yaml", "*.local.json",
+    ".claude/*", "*/.claude/*", ".codex/*", "*/.codex/*", ".gemini/*", "*/.gemini/*", ".mcp.json", "*/.mcp.json",
+    ".gitignore", "*/.gitignore", ".gitattributes", "*/.gitattributes", ".gitmodules", ".npmrc", "*/.npmrc",
+    ".github/*", "*/.github/*", ".husky/*", "*/.husky/*", ".env*", "*/.env*", "*.local.yaml", "*.local.json",
 )
 RECEIPT_KEYS = ("kind", "verdict", "base", "commit", "author", "model")
 TEST_TIMEOUT_SECONDS = 3600

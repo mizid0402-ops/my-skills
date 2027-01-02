@@ -44,7 +44,8 @@ def new_task_id() -> str:
 
 def valid_task_id(task_id: str) -> bool:
     """编号要当文件夹名用。"""
-    return bool(task_id.strip(". ")) and not re.search(r'[\\/:*?"<>|\x00-\x1f]', task_id)
+    return (bool(task_id) and not task_id.endswith((".", " ")) and not re.search(r'[\\/:*?"<>|\x00-\x1f]', task_id)
+            and not re.match(r"(con|prn|aux|nul|com\d|lpt\d)(\.|$)", task_id, re.I))  # Windows 保留名
 
 
 def runs_dir() -> Path:
@@ -231,21 +232,22 @@ class RunRecord:
         queue = []
         for path in self.waiting():
             try:
-                message = json.loads(path.read_text(encoding="utf-8"))
-                time_, text, context = str(message["time"]), message["text"], message.get("context")
+                raw = json.loads(path.read_text(encoding="utf-8-sig"))
+                time_, text, context = str(raw["time"]), raw["text"], raw.get("context")
+                extra = {k: raw[k] for k in ("from", "workspace", "writable") if k in raw and raw[k] is not None}
                 if not isinstance(text, str) or not text.strip():
                     raise ValueError
             except FileNotFoundError:
                 continue  # 刚被撤回
             except (OSError, ValueError, KeyError, TypeError):
-                time_, text, context = "", None, None
-            queue.append((time_, path.stem, text, context, path))
-        for time_, name, text, context, path in sorted(queue, key=lambda item: item[:2]):
+                time_, text, context, extra = "", None, None, {}
+            queue.append((time_, path.stem, text, context, extra, path))
+        for time_, name, text, context, extra, path in sorted(queue, key=lambda item: item[:2]):
             try:
                 _patiently(lambda: os.rename(path, path.with_name(f"{name}.sending.json")))
             except OSError:
                 continue
-            message = {"id": name, "time": time_ or now(), "text": text, **({"context": context} if context else {})}
+            message = {"id": name, "time": time_ or now(), "text": text, **({"context": context} if context else {}), **extra}
             if text is None:
                 self.close_message({**message, "text": ""}, error="留言格式不对")
                 continue
@@ -264,7 +266,8 @@ class RunRecord:
             entry["error"] = unread["error"] = error
             self._write(f"inbox/{sending.name}", json.dumps({**message, "error": error}, ensure_ascii=False) + "\n")
         self._append("turns.jsonl", entry)
-        self._append("unread.jsonl", unread)
+        if message.get("from") != "office":
+            self._append("unread.jsonl", unread)
         try:
             _patiently(lambda: os.replace(sending, sending.with_name(
                 f"{message['id']}.{'sent' if error is None else 'failed'}.json")))
@@ -272,8 +275,11 @@ class RunRecord:
             pass
 
     def add_question(self, message: dict[str, object]) -> None:
-        self._append("turns.jsonl", {"id": message["id"], "time": message["time"], "role": "user",
-                                     "text": message["text"]})
+        entry: dict[str, object] = {"id": message["id"], "time": message["time"], "role": "user",
+                                    "text": message["text"]}
+        if message.get("from"):
+            entry["from"] = message["from"]
+        self._append("turns.jsonl", entry)
 
     def fail_interrupted(self) -> None:
         """处理者中途退出会留下 sending，不知道是否已送达，所以不重发。调用方要拿着 lock()。"""
